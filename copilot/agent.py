@@ -9,6 +9,7 @@ The model never executes anything itself.
 Run:  python -m copilot.agent "your question"            # one question, with trace
       python -m copilot.agent "your question" --vs-rag   # same question through rag.py too
       python -m copilot.agent                            # the 5-question test set + summary
+      python -m copilot.agent --only unanswerable,vague,compare   # a subset of the test set
 """
 import ast
 import json
@@ -20,8 +21,7 @@ import jsonschema
 from google.genai import types
 
 from copilot.companies import COMPANIES
-from copilot.config import MODEL
-from copilot.llm import get_client
+from copilot.llm import generate
 from copilot.rag import ANSWER_RULES
 from copilot.retrieval import get_page, search
 
@@ -130,7 +130,7 @@ CONFIG = types.GenerateContentConfig(
 
 def call_llm(contents: list) -> dict:
     """One Gemini call. Returns text (final answer) or tool calls, plus token usage."""
-    response = get_client().models.generate_content(model=MODEL, contents=contents, config=CONFIG)
+    response = generate(contents, CONFIG)
     usage = response.usage_metadata
     calls = response.function_calls or []
     return {
@@ -223,7 +223,9 @@ def show(result: dict) -> None:
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    argv = sys.argv[1:]
+    only_value = argv[argv.index("--only") + 1] if "--only" in argv else None
+    args = [a for a in argv if not a.startswith("--") and a != only_value]
     if args:
         q = args[0]
         print(f"Q: {q}\nAGENT trace:")
@@ -234,10 +236,18 @@ if __name__ == "__main__":
             print("\n" + "=" * 70 + "\nWORKFLOW (rag.py):")
             show_rag(ask(q))
     else:
+        only = only_value.split(",") if only_value else None
         rows = []
         for kind, q in TESTS:
+            if only and kind not in only:
+                continue
             print("\n" + "=" * 70 + f"\n[{kind}] {q}")
-            r = run_agent(q)
+            try:
+                r = run_agent(q)
+            except Exception as e:                  # one failure must not kill the whole run
+                print(f"FAILED: {type(e).__name__}: {e}")
+                rows.append((kind, "-", "-", "-", "-", "error"))
+                continue
             show(r)
             rows.append((kind, r["steps"], r["llm_calls"], r["tokens"], r["seconds"], r["stopped"]))
         print("\n" + "=" * 70)

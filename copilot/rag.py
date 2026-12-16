@@ -11,8 +11,7 @@ import sys
 
 from google.genai import types
 
-from copilot.config import MODEL
-from copilot.llm import get_client
+from copilot.llm import generate
 from copilot.retrieval import expand_to_pages, hybrid_search
 
 # Domain rules, shared with the agent's system prompt (single source of truth)
@@ -46,10 +45,8 @@ def answer(question: str, hits: list) -> dict:
     if not hits:
         return {"text": "The report sections I have don't cover this.", "sources": []}
     prompt = f"Sources:\n\n{build_context(hits)}\n\nQuestion: {question}"
-    response = get_client().models.generate_content(
-        model=MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(system_instruction=SYSTEM, temperature=0),
+    response = generate(
+        prompt, types.GenerateContentConfig(system_instruction=SYSTEM, temperature=0)
     )
     usage = response.usage_metadata
     return {

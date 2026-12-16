@@ -10,3 +10,6 @@ FOLDER = ROOT / "annual_reports"
 CHROMA_PATH = FOLDER / "chroma_db"
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]      # fails loudly if .env is missing
+
+MODEL = "..."               # your main transcription model from Colab
+FIX_MODEL = "gemini-flash-latest"   # the stronger retry model (check your Colab value)

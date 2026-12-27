@@ -2,6 +2,7 @@
 Shared embedding logic. Ingest (documents) and retrieval (queries) MUST use the same
 model and the same text format, so they both import from here.
 """
+import sys
 from functools import lru_cache
 
 from sentence_transformers import SentenceTransformer
@@ -15,7 +16,8 @@ QUERY_PREFIX = "Represent this sentence for searching relevant passages: "   # B
 def get_embedder() -> SentenceTransformer:
     """Load the model once, on first use (not at import: it's ~440 MB)."""
     model = SentenceTransformer(MODEL_NAME)
-    print("Embedding device:", model.device)
+    # print("Embedding device:", model.device)
+    print("Embedding device:", model.device, file=sys.stderr)
     return model
 
 

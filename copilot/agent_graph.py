@@ -18,6 +18,8 @@ from langgraph.store.sqlite import SqliteStore
 
 from copilot.agent import CONFIG, FINAL_CONFIG, TOOLS, execute
 from copilot.llm import generate
+from copilot.mcp_bridge import REPORTS_SERVER, MCPBridge
+from copilot.tool_pins import keep_approved
 
 
 
@@ -41,6 +43,7 @@ class AgentState(TypedDict):
 class Context:
     """Per-run facts set by OUR code (from the login / CLI), never by the model."""
     user_id: str
+    reports: MCPBridge | None = None
 
 
 # The ONLY things long-term memory may hold: preferences about HOW to answer, never facts.
@@ -54,7 +57,11 @@ PREFERENCES = {
 def prefs_namespace(user_id: str) -> tuple[str, ...]:
     return ("users", user_id, "preferences")
 
-SAFE_TOOLS = {"search_report", "get_page", "calculate"}  # reviewed read-only tools; anything else needs a human
+PREFIX = "reports__"
+REPORT_TOOLS = {}   # filled by set_tools: Gemini's name -> the server's name
+SAFE_TOOLS = {PREFIX + "search_reports", PREFIX + "get_page", PREFIX + "get_financials", "calculate"}
+
+
 MAX_STEPS = 6
 TOKEN_BUDGET = 60_000
 KEEP_TURNS = 2       # Day 4: how many recent questions (with their tool calls and answers) the model sees
@@ -97,6 +104,28 @@ GRAPH_CONFIG = CONFIG.model_copy(update={
 })
 GRAPH_FINAL_CONFIG = GRAPH_CONFIG.model_copy(update={"tool_config": FINAL_CONFIG.tool_config})
 
+CALCULATE_TOOL = next(t for t in TOOLS if t["name"] == "calculate")
+
+
+def set_tools(report_tools: list[dict]) -> None:
+    """Show Gemini the server's tools plus our two local ones."""
+    global GRAPH_CONFIG, GRAPH_FINAL_CONFIG
+    REPORT_TOOLS.clear()
+    renamed = []
+    for t in report_tools:
+        new_name = PREFIX + t["name"]
+        REPORT_TOOLS[new_name] = t["name"]
+        renamed.append({**t, "name": new_name})
+    declarations = []
+    for t in renamed + [CALCULATE_TOOL, TICKET_TOOL]:
+        declarations.append(types.FunctionDeclaration(
+            name=t["name"],
+            description=t["description"],
+            parameters_json_schema=t["parameters"],
+        ))
+    new_tools = [types.Tool(function_declarations=declarations)]
+    GRAPH_CONFIG = GRAPH_CONFIG.model_copy(update={"tools": new_tools})
+    GRAPH_FINAL_CONFIG = GRAPH_FINAL_CONFIG.model_copy(update={"tools": new_tools})
 
 # ---------- translator: our plain dicts -> Gemini's format ----------
 def to_gemini(messages: list[dict]) -> list[types.Content]:
@@ -220,8 +249,17 @@ def agent_node(state: AgentState, runtime: Runtime[Context]) -> dict:
         update["answer"] = out["text"]
     return update
 
+def call_report_tool(call: dict, seen: set, reports) -> dict:
+    """Run one report tool on the MCP server, unless we already have its result."""
+    key = (call["name"], json.dumps(call["args"], sort_keys=True))
+    if key in seen:
+        return {"error": "Duplicate call: you already have this result. Use it, or answer."}
+    reply = reports.call(REPORT_TOOLS[call["name"]], call["args"])
+    if "error" not in reply:
+        seen.add(key)
+    return reply
 
-def tools_node(state: AgentState, config: RunnableConfig) -> dict:
+def tools_node(state: AgentState, config: RunnableConfig, runtime: Runtime[Context]) -> dict:
     thread = config["configurable"]["thread_id"]
     seen = {tuple(k) for k in state["seen_calls"]}
     results = []
@@ -233,8 +271,12 @@ def tools_node(state: AgentState, config: RunnableConfig) -> dict:
                 content = {"result": create_review_ticket(call["args"], key=f"{thread}:{state.get('turn', 1)}:{state['steps']}:{i}")}
             except jsonschema.ValidationError as e:
                 content = {"error": f"Invalid arguments: {e.message}"}
+        elif call["name"] in REPORT_TOOLS:
+            content = call_report_tool(call, seen, runtime.context.reports)         
+        elif call["name"] == "calculate":
+            content = execute(call, seen)      # agent.py: validation + duplicate detection
         else:
-            content = execute(call, seen)            # agent.py: validation + duplicate detection
+            content = {"error": f"Tool '{call['name']}' is not available."}
         status = "ok" if "error" not in content else f"ERROR {content['error'][:80]}"
         print(f"  [tools] {call['name']}({json.dumps(call['args'])}) -> {status}")
         results.append({"role": "tool", "id": call["id"], "name": call["name"], "content": content})
@@ -352,14 +394,19 @@ def main() -> None:
                 print(f"{item.key} = {v['value']}   (set by {v['set_by']} via {v['source']} at {v['set_at']})")
         if (a.set_pref or a.forget or a.memories) and not a.thread:
             return
-        run_thread(p, a, store)
+        if a.history or a.memory:
+            run_thread(p, a, store, None)
+            return
+        with MCPBridge(REPORTS_SERVER) as reports:
+            set_tools(keep_approved(reports.list_tools()))
+            run_thread(p, a, store, reports)
 
-def run_thread(p: argparse.ArgumentParser, a: argparse.Namespace, store) -> None:
+def run_thread(p: argparse.ArgumentParser, a: argparse.Namespace, store, reports) -> None:
     if not a.thread:
         p.error("give a thread id, e.g.  python -m copilot.agent_graph r6 \"your question\"")
 
     config = {"configurable": {"thread_id": a.thread}, "recursion_limit": 30}
-    context = Context(user_id=a.user)
+    context = Context(user_id=a.user, reports=reports)
     with SqliteSaver.from_conn_string("checkpoints.sqlite") as saver:
         graph = build_graph(saver, store)
         snapshot = graph.get_state(config)          # what is saved for this thread right now

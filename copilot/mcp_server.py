@@ -56,6 +56,12 @@ def get_page(
         raise ToolError(f"{company} PDF page {pdf_page} is not in the index.")
     return page
 
+def amount_text(value: int, unit: str) -> str:
+    """The amount with its unit, ready to copy into an answer."""
+    if unit == "INR crore":
+        return f"₹{value:,} crore"
+    return f"₹{value:,} million (₹{value / 10:,.10g} crore)"
+
 @mcp.tool()
 def get_financials(company: Company, metric: Metric) -> dict[str, Any]:
     """Get a checked FY 2026 figure, the FY 2025 figure and the growth rate.
@@ -68,9 +74,10 @@ def get_financials(company: Company, metric: Metric) -> dict[str, Any]:
         available = [m for c, m in FIGURES if c == company]
         raise ToolError(f"No {metric} for {company}. Available: {available}")
     growth = (row["fy2026"] - row["fy2025"]) / row["fy2025"] * 100
-    in_crore = row["fy2026"] if row["unit"] == "INR crore" else row["fy2026"] / 10
     return {"company": company, "metric": metric, **row,
-            "growth_pct": round(growth, 2), "fy2026_in_crore": in_crore}
+            "growth_pct": round(growth, 2),
+            "fy2026_text": amount_text(row["fy2026"], row["unit"]),
+            "fy2025_text": amount_text(row["fy2025"], row["unit"])}
     
 if __name__ == "__main__":
     mcp.run()

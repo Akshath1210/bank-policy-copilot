@@ -19,6 +19,7 @@ from langgraph.store.sqlite import SqliteStore
 from copilot.agent import CONFIG, FINAL_CONFIG, TOOLS, execute
 from copilot.llm import generate
 from copilot.mcp_bridge import REPORTS_SERVER, MCPBridge
+from copilot.number_check import unsupported_numbers, wrong_units
 from copilot.tool_pins import keep_approved
 
 
@@ -38,6 +39,8 @@ class AgentState(TypedDict):
     summarized_upto: int                              # messages before this index are in the summary
     constraints: Annotated[list[str], operator.add]   # pinned instructions: never summarised, never trimmed
     user_id: str
+    report_calls: int
+    bad_numbers: list[float]
 
 @dataclass
 class Context:
@@ -64,6 +67,7 @@ SAFE_TOOLS = {PREFIX + "search_reports", PREFIX + "get_page", PREFIX + "get_fina
 
 MAX_STEPS = 6
 TOKEN_BUDGET = 60_000
+MAX_REPORT_CALLS = 10
 KEEP_TURNS = 2       # Day 4: how many recent questions (with their tool calls and answers) the model sees
 
 # ---------- the side-effecting tool ----------
@@ -239,16 +243,17 @@ def agent_node(state: AgentState, runtime: Runtime[Context]) -> dict:
     print(f"  [agent] step {state['steps'] + 1} (model sees {recent} of {len(state['messages'])} messages{note})")
     out = call_gemini(context)
     update = {
-        "messages": [{"role": "model", "content": out["content"],
-                      "text": out["text"], "tool_calls": out["tool_calls"]}],
         "steps": state["steps"] + 1,
         "tokens": state["tokens"] + out["tokens"],
         "pending_calls": out["tool_calls"],
     }
-    if not out["tool_calls"]:
+    if out["tool_calls"]:
+        update["messages"] = [{"role": "model", "content": out["content"],
+                               "text": out["text"], "tool_calls": out["tool_calls"]}]
+    else:
         update["answer"] = out["text"]
     return update
-
+    
 def call_report_tool(call: dict, seen: set, reports) -> dict:
     """Run one report tool on the MCP server, unless we already have its result."""
     key = (call["name"], json.dumps(call["args"], sort_keys=True))
@@ -262,6 +267,7 @@ def call_report_tool(call: dict, seen: set, reports) -> dict:
 def tools_node(state: AgentState, config: RunnableConfig, runtime: Runtime[Context]) -> dict:
     thread = config["configurable"]["thread_id"]
     seen = {tuple(k) for k in state["seen_calls"]}
+    used = state.get("report_calls", 0)
     results = []
     for i, call in enumerate(state["pending_calls"]):
         if call["name"] == "create_review_ticket":
@@ -271,8 +277,11 @@ def tools_node(state: AgentState, config: RunnableConfig, runtime: Runtime[Conte
                 content = {"result": create_review_ticket(call["args"], key=f"{thread}:{state.get('turn', 1)}:{state['steps']}:{i}")}
             except jsonschema.ValidationError as e:
                 content = {"error": f"Invalid arguments: {e.message}"}
+        elif call["name"] in REPORT_TOOLS and used >= MAX_REPORT_CALLS:
+            content = {"error": "Report call limit reached. Answer with the evidence you have."}
         elif call["name"] in REPORT_TOOLS:
-            content = call_report_tool(call, seen, runtime.context.reports)         
+            used += 1
+            content = call_report_tool(call, seen, runtime.context.reports)        
         elif call["name"] == "calculate":
             content = execute(call, seen)      # agent.py: validation + duplicate detection
         else:
@@ -280,16 +289,19 @@ def tools_node(state: AgentState, config: RunnableConfig, runtime: Runtime[Conte
         status = "ok" if "error" not in content else f"ERROR {content['error'][:80]}"
         print(f"  [tools] {call['name']}({json.dumps(call['args'])}) -> {status}")
         results.append({"role": "tool", "id": call["id"], "name": call["name"], "content": content})
-    return {"messages": results, "pending_calls": [], "seen_calls": [list(k) for k in seen]}
+    return {"messages": results, "pending_calls": [], "seen_calls": [list(k) for k in seen], "report_calls": used}
 
 
-def route_after_agent(state: AgentState) -> Literal["tools", "approval", "force_final", "__end__"]:
+def route_after_agent(state: AgentState) -> Literal["tools", "approval", "force_final", "check"]:
     if state["answer"] is not None:
-        return END
+        return "check"
     if state["steps"] >= MAX_STEPS or state["tokens"] >= TOKEN_BUDGET:
         return "force_final"
     if any(call["name"] not in SAFE_TOOLS for call in state["pending_calls"]):
         return "approval"
+    wants_report = any(call["name"] in REPORT_TOOLS for call in state["pending_calls"])
+    if wants_report and state.get("report_calls", 0) >= MAX_REPORT_CALLS:
+        return "force_final"
     return "tools"
 
 
@@ -313,16 +325,40 @@ def force_final_node(state: AgentState, runtime: Runtime[Context]) -> dict:
     nudge = {"role": "user", "text": "Step limit reached. Answer now using only the evidence above, "
                                      "and say clearly what you could not find."}
     out = call_gemini(msgs + [nudge], tools_on=False)
-    return {"answer": out["text"], "partial": True, "tokens": state["tokens"] + out["tokens"]}
+    not_run = [{"role": "tool", "id": call["id"], "name": call["name"],
+                "content": {"error": "Not run: the limit was reached."}}
+               for call in state["pending_calls"]]
+    return {"answer": out["text"], "partial": True, "tokens": state["tokens"] + out["tokens"],
+            "messages": not_run, "pending_calls": []}
+    
+def answer_message(text: str) -> dict:
+    return {"role": "model", "content": {"role": "model", "parts": [{"text": text}]},
+            "text": text, "tool_calls": []}
 
+def check_node(state: AgentState) -> dict:
+    bad = unsupported_numbers(state["answer"], state["messages"])
+    bad = bad + wrong_units(state["answer"], state["messages"])
+    print(f"  [check] numbers to check: {bad}")
+    if bad or state["partial"]:
+        return {"bad_numbers": bad}
+    return {"bad_numbers": [], "messages": [answer_message(state["answer"])]}
+
+
+def route_after_check(state: AgentState) -> Literal["review", "__end__"]:
+    if state["bad_numbers"] or state["partial"]:
+        return "review"
+    return END
 
 def review_node(state: AgentState) -> dict:
     print("  [review] node starts")
-    decision = interrupt({"type": "answer_review", "answer": state["answer"]})
+    decision = interrupt({"type": "answer_review", "answer": state["answer"],
+                          "numbers_to_check": state["bad_numbers"]})
     print(f"  [review] human said: {decision}")
-    if decision == "approve":
-        return {}
-    return {"answer": "Held for a human analyst: the agent could not verify an answer."}
+    answer = state["answer"]
+    if decision != "approve":
+        answer = "Held for a human analyst: the agent could not verify an answer."
+    return {"answer": answer, "messages": [answer_message(answer)]}
+    
 
 
 # ---------- wiring ----------
@@ -333,12 +369,14 @@ def build_graph(checkpointer=None, store=None):
     builder.add_node("tools", tools_node)
     builder.add_node("approval", approval_node)
     builder.add_node("force_final", force_final_node)
+    builder.add_node("check", check_node)
     builder.add_node("review", review_node)
     builder.add_edge(START, "summarize")
     builder.add_edge("summarize", "agent")
     builder.add_edge("tools", "agent")
-    builder.add_conditional_edges("agent", route_after_agent, ["tools", "approval", "force_final", END])
-    builder.add_edge("force_final", "review")
+    builder.add_conditional_edges("agent", route_after_agent, ["tools", "approval", "force_final", "check"])
+    builder.add_edge("force_final", "check")
+    builder.add_conditional_edges("check", route_after_check, ["review", END])
     builder.add_edge("review", END)
     return builder.compile(checkpointer=checkpointer, store=store)
 
@@ -347,7 +385,7 @@ def new_turn(question: str, turn: int, pins: list[str] | None = None, user_id: s
     """Input for one question on a thread. `messages` and `constraints` are APPENDED (operator.add);
     the other fields here are overwritten. Fields NOT listed (summary, summarized_upto) are kept."""
     return {"question": question, "turn": turn, "messages": [{"role": "user", "text": question}],
-                "steps": 0, "tokens": 0, "answer": None, "pending_calls": [],
+                "steps": 0, "tokens": 0, "report_calls": 0, "answer": None, "pending_calls": [],
                 "seen_calls": [], "partial": False, "constraints": pins or [], "user_id": user_id}
 
 # ---------- run ----------
